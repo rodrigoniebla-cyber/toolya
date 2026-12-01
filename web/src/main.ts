@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { enableAdb, isKnownDevice } from "./goggles";
 import { stat, getSupportId, askDntRoot } from "./stat";
 import { fetchLatestRelease, loadManifest, installFromRelease, startMods, uninstallNatartos, setModEnabled, applyBackground, ensureDoomWad, noverity, downloadDoomWad, pushDoomWad, type Release, type Manifest, type CustomMod } from "./natartos";
-import { connectAdb, readUsage, run, runInDir, setUsbMode, usbCfgString, setSelinux, getSelinux, natartosStatus, natartosSafe, natartosDump, pushFile, pullFile } from "./adb";
+import { connectAdb, readUsage, run, runInDir, setUsbMode, usbCfgString, setSelinux, getSelinux, natartosStatus, natartosSafe, natartosBootStart, natartosBootStatus, natartosPolicyResult, natartosDump, pushFile, pullFile } from "./adb";
 import { toScreenJpeg, previewInto, bgraToCanvas } from "./image";
 import { startStream, type StreamHandle } from "./stream";
 import { startPcStream, type PcStreamHandle } from "./pc-stream";
@@ -457,6 +457,27 @@ async function refreshNatartos() {
       : "not installed";
     $("nat-boot").textContent = s.bootcount;
     ($("nat-safe") as HTMLInputElement).checked = s.disabled;
+    // Boot start (power-on menu): only toggleable once natartos is installed.
+    const bootCk = $("nat-bootstart") as HTMLInputElement;
+    bootCk.disabled = !s.installed;
+    if (s.installed) {
+      try {
+        bootCk.checked = (await natartosBootStatus(adb)).enabled;
+        // Surface the result of a detached SELinux-patch install, if any.
+        const pr = await natartosPolicyResult(adb);
+        if (pr === "rejected") {
+          bootInstallPending = false;
+          showNatBanner("The kernel rejected the SELinux patch — nothing was saved, boot start is not enabled.", "err");
+        } else if (pr === "ok" && bootCk.checked) {
+          bootInstallPending = false;
+          showNatBanner("SELinux patch installed and boot start is ON — reboot the goggles to get the menu at power-on.", "ok");
+        } else if (pr === "pending") {
+          showNatBanner("Policy install still finishing — wait a few seconds and press Refresh again.", "busy");
+        }
+      } catch { /* leave as-is */ }
+    } else {
+      bootCk.checked = false;
+    }
     const modsEl = $("nat-mods");
     if (s.mods.length > 0) {
       // Each entry is "<name>.so" or "<name>.so (enabled)". Show as chips with
@@ -541,6 +562,51 @@ $("nat-safe").addEventListener("change", async (e) => {
     reportAdbError("natartos safe", err);
   }
 });
+$("nat-bootstart").addEventListener("change", async (e) => {
+  if (!adb) return;
+  const ck = e.target as HTMLInputElement;
+  const on = ck.checked;
+  if (on && !confirm(
+    "Show the Stock/Modified menu at power-on?\n\n" +
+    "Experimental and unverified. It stays on /vendor (never /system), and an " +
+    "unattended or failed boot lands on Stock. Test with USB connected so you " +
+    "can turn it off if a boot misbehaves.")) {
+    ck.checked = false;
+    return;
+  }
+  log(`natartos boot start → ${on ? "ON (menu at power-on)" : "OFF (stock at power-on)"}`);
+  if (on) showNatBanner("Installing boot start…", "busy");
+  try {
+    const res = await natartosBootStart(adb, on, log);
+    if (res === "pending") {
+      // The SELinux patch loads into the live kernel, which drops the USB for a
+      // few seconds. The install finishes on-device on its own; the user must
+      // reconnect + Refresh to read the result. The flag re-shows this after the
+      // drop resets the UI (see disconnect()).
+      bootInstallPending = true;
+      showNatBanner(
+        "<b>⚠️ The connection is about to drop — that's expected, not an error.</b><br>" +
+        "Loading the SELinux patch resets the USB link. The install keeps running " +
+        "<b>on the goggles</b> by itself.<br><br>" +
+        "<b>What to do:</b> wait ~10 seconds, click <b>Connect</b> to reconnect, then press " +
+        "<b>Refresh</b> in this panel. Refreshing is how it checks whether the patch took " +
+        "(✅ installed / ⛔ rejected).", "busy");
+    } else {
+      showNatBanner(on
+        ? "Boot start ON — reboot the goggles and the Stock/Modified menu will show at power-on."
+        : "Boot start OFF — power-on returns to stock.", "ok");
+      await refreshNatartos();
+    }
+  } catch (err) {
+    ck.checked = !on;
+    reportAdbError("natartos boot start", err);
+    showNatBanner("Boot start failed: " + friendlyError(err), "err");
+  }
+});
+// Set while a detached SELinux-patch install is finishing on the device. The
+// live policy load drops the USB, so disconnect() re-shows the reconnect+Refresh
+// instruction, and refreshNatartos() clears this once it reads a result.
+let bootInstallPending = false;
 // natartos install: gated on a real release existing (none yet → stays inert).
 let natRelease: Release | null = null;
 let natManifest: Manifest | null = null;
@@ -551,6 +617,7 @@ function updateNatInstall() {
   btn("nat-noverity", !(DRY || adb));
   btn("doom-dl", !(DRY || adb));
   btn("nat-dump", !(DRY || adb));
+  btn("pull-go", !(DRY || adb));
 }
 function renderMods(m: Manifest) {
   const list = $("mod-list");
@@ -763,6 +830,30 @@ $("nat-dump").addEventListener("click", async () => {
     btn("nat-dump", false);
   }
 });
+$("pull-go").addEventListener("click", async () => {
+  if (!adb) return;
+  const path = ($("pull-path") as HTMLInputElement).value.trim();
+  if (!path) return;
+  btn("pull-go", true);
+  log(`pulling ${path}…`);
+  try {
+    const bytes = await pullFile(adb, path);
+    const name = path.split("/").pop() || "file";
+    const url = URL.createObjectURL(new Blob([bytes as BufferSource], { type: "application/octet-stream" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    log(`pulled ${path} — ${bytes.length} bytes → ${name}`);
+  } catch (err) {
+    reportAdbError("pull", err);
+  } finally {
+    btn("pull-go", false);
+  }
+});
 $("dump-copy").addEventListener("click", () => {
   const ta = $("dump-text") as HTMLTextAreaElement;
   void navigator.clipboard.writeText(ta.value).then(() => {
@@ -973,6 +1064,14 @@ async function disconnect() {
   btn("nat-dump", true);
   $("nat-mods").hidden = true;
   if (canUsb) btn("btn-connect", false);
+  // If a SELinux-patch install was in flight, this disconnect is the expected
+  // USB drop. Keep a loud, actionable banner on screen through it.
+  if (bootInstallPending) {
+    showNatBanner(
+      "<b>🔌 Disconnected — this is the expected USB drop, not a failure.</b><br>" +
+      "The SELinux patch is finishing on the goggles. Click <b>Connect</b> to reconnect, " +
+      "then press <b>Refresh</b> in the natartos panel to check whether it installed.", "busy");
+  }
   log("disconnected");
 }
 

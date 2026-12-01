@@ -214,6 +214,184 @@ export async function natartosSafe(adb: Adb, on: boolean): Promise<void> {
   else await run(adb, `rm -f ${n.disabled}; printf '\\x00\\x00\\x00\\x00' > ${n.bootcount}`);
 }
 
+// --- boot start (experimental power-on menu) ---
+
+const BOOT_RC_DEVICE = "/vendor/etc/init/natartos.rc";
+const BOOT_SH_DEVICE = "/vendor/natartos/boot.sh";
+const BOOT_FLAG = "/data/.natartos_boot_enabled";
+
+// Shipped to /vendor/etc/init/ (never /system). Keep in sync with
+// natartos:deploy/natartos.rc.
+const BOOT_RC_CONTENT = `# natartos.rc — OPT-IN boot start for natartos (installed by toolya).
+# Runs as vendor_init (made permissive by the SELinux patch); triggered by the
+# property DJI sets to start the display, since sys.boot_completed never fires.
+service natartos_boot /system/bin/sh /vendor/natartos/boot.sh
+    class late_start
+    user root
+    group root system
+    seclabel u:r:vendor_init:s0
+    oneshot
+    disabled
+
+on property:dji.glasses_service=1
+    start natartos_boot
+`;
+
+export interface BootStartStatus {
+  rc: boolean;      // the init .rc is on the device
+  sh: boolean;      // boot.sh (installed with natartos) is present
+  flag: boolean;    // the master enable flag is set
+  enabled: boolean; // all three → menu shows at power-on
+}
+
+// Optional self-provisioning payload. A delivered single-file build can inject
+// window.__NATARTOS_BOOT_FILES__ = [{path, b64, mode}] with the boot files
+// (boot.sh, updated inject.sh, bootmenu binary, natartos.rc). When present, the
+// toggle installs them straight to the goggles — no release/CLI needed.
+interface BootFile { path: string; b64: string; mode: string }
+function bootPayload(): BootFile[] | null {
+  const g = (globalThis as unknown as { __NATARTOS_BOOT_FILES__?: unknown }).__NATARTOS_BOOT_FILES__;
+  return Array.isArray(g) && g.length > 0 ? (g as BootFile[]) : null;
+}
+// Optional embedded SELinux policy patch (base64 of a patched precompiled_sepolicy
+// that marks vendor_init permissive). When present, the toggle runtime-load-tests
+// it into the live kernel first, and only persists it to /vendor if the kernel
+// accepts it — so an untested policy can never bootloop the device.
+function sepolicyPayload(): string | null {
+  const g = (globalThis as unknown as { __NATARTOS_SEPOLICY__?: unknown }).__NATARTOS_SEPOLICY__;
+  return typeof g === "string" && g.length > 0 ? g : null;
+}
+const SEPOL_DEV = "/data/local/tmp/natartos_sepol_patched";
+const SEPOL_LIVE = "/vendor/etc/selinux/precompiled_sepolicy";
+const SEPOL_BACKUP = "/vendor/etc/selinux/precompiled_sepolicy.natartos_orig";
+const SEPOL_SCRIPT = "/data/local/tmp/natartos_policy_install.sh";
+const SEPOL_RESULT = "/data/local/tmp/natartos_policy_result";
+// devmem addresses for the SELinux enforce byte (per toolya contract).
+const PERMISSIVE_SH =
+  'for A in 0x17b6648 0x17e6888; do V=$(busybox devmem $A 32 2>/dev/null) || continue; ' +
+  'case "$V" in 0x01000100|0x01000000) busybox devmem $(printf 0x%X $((A+1))) 8 0x00; break;; esac; done';
+
+// Runs ON the device, detached (setsid), so the ADB/USB drop caused by the
+// live policy load can't interrupt it. Load-tests the patch into the running
+// kernel; only on success does it back up the stock policy, persist the patch,
+// and set the enable flag. Writes OK / REJECTED to SEPOL_RESULT either way.
+const SEPOL_INSTALL_SCRIPT =
+  "#!/system/bin/sh\n" +
+  "sleep 1\n" +
+  `rm -f ${SEPOL_RESULT}\n` +
+  `perm() { ${PERMISSIVE_SH}; }\n` +
+  "perm\n" +
+  // bs must exceed the policy size: /sys/fs/selinux/load needs the whole policy
+  // in ONE write(). Use a plain byte count — this device's toybox dd rejects the
+  // "1M" suffix ("illegal number"), which silently failed every earlier install.
+  `dd if=${SEPOL_DEV} of=/sys/fs/selinux/load bs=8388608 2>/dev/null; L=$?\n` +
+  "perm\n" +                                   // the load resets the enforce byte
+  'if [ "$L" = 0 ]; then\n' +
+  "  mount -o remount,rw /vendor\n" +
+  `  [ -f ${SEPOL_BACKUP} ] || cp ${SEPOL_LIVE} ${SEPOL_BACKUP}\n` +
+  `  cp ${SEPOL_DEV} ${SEPOL_LIVE}\n` +
+  `  touch ${BOOT_FLAG}\n` +
+  "  sync\n" +
+  `  echo OK > ${SEPOL_RESULT}\n` +
+  "else\n" +
+  `  echo REJECTED > ${SEPOL_RESULT}\n` +
+  "fi\n";
+
+/** Kick off the detached policy install. Returns immediately; the live-load
+ *  drops the USB a moment later, so the caller must stop touching ADB and have
+ *  the user reconnect + refresh to read the result. */
+async function installSepolicyDetached(adb: Adb, b64: string, log?: (s: string) => void): Promise<void> {
+  log?.("pushing SELinux patch…");
+  await pushFile(adb, SEPOL_DEV, b64ToBytes(b64));
+  await pushFile(adb, SEPOL_SCRIPT, new TextEncoder().encode(SEPOL_INSTALL_SCRIPT));
+  await run(adb, `rm -f ${SEPOL_RESULT}`);
+  log?.("starting policy load — USB will drop for a few seconds (expected). Reconnect, then Refresh.");
+  // setsid detaches it from this adb shell so it survives the USB reset.
+  await run(adb, `setsid sh ${SEPOL_SCRIPT} </dev/null >/dev/null 2>&1 &`);
+}
+
+/** Read the detached policy install's result, if present. */
+export async function natartosPolicyResult(adb: Adb): Promise<"ok" | "rejected" | "pending" | "none"> {
+  const r = (await run(adb, `cat ${SEPOL_RESULT} 2>/dev/null`)).trim();
+  if (r === "OK") return "ok";
+  if (r === "REJECTED") return "rejected";
+  const exists = (await run(adb, `[ -f ${SEPOL_SCRIPT} ] && echo 1 || echo 0`)).trim() === "1";
+  return exists ? "pending" : "none";
+}
+function b64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function parentDir(p: string): string {
+  const i = p.lastIndexOf("/");
+  return i > 0 ? p.slice(0, i) : "/";
+}
+
+export async function natartosBootStatus(adb: Adb): Promise<BootStartStatus> {
+  const has = async (p: string) =>
+    (await run(adb, `[ -f ${p} ] && echo 1 || echo 0`)).trim() === "1";
+  const rc = await has(BOOT_RC_DEVICE);
+  const sh = await has(BOOT_SH_DEVICE);
+  const flag = await has(BOOT_FLAG);
+  return { rc, sh, flag, enabled: rc && sh && flag };
+}
+
+/** Turn the power-on Stock/Modified menu on or off.
+ *  on  → install the init .rc (if missing) + set the enable flag.
+ *  off → clear the flag (the .rc stays but is inert). */
+export async function natartosBootStart(
+  adb: Adb,
+  on: boolean,
+  log?: (s: string) => void,
+): Promise<"ok" | "pending"> {
+  if (!on) {
+    await run(adb, `rm -f ${BOOT_FLAG} ${SEPOL_RESULT} ${SEPOL_SCRIPT}`);
+    // Revert the SELinux patch too (restore the stock policy from our backup).
+    await run(adb,
+      `if [ -f ${SEPOL_BACKUP} ]; then mount -o remount,rw /vendor; ` +
+      `cp ${SEPOL_BACKUP} ${SEPOL_LIVE} && rm -f ${SEPOL_BACKUP}; sync; fi`);
+    await run(adb, "sync");
+    return "ok";
+  }
+
+  // The device boots enforcing — go permissive first, or writing /vendor (and
+  // /sys/fs/selinux/load for the policy test) is denied.
+  await run(adb, PERMISSIVE_SH);
+  await run(adb, "mount -o remount,rw /vendor");
+
+  const payload = bootPayload();
+  if (payload) {
+    // Self-contained install: push every boot file from the embedded payload.
+    for (const f of payload) {
+      log?.(`pushing ${f.path}…`);
+      await run(adb, `mkdir -p ${parentDir(f.path)}`);
+      await pushFile(adb, f.path, b64ToBytes(f.b64));
+      await run(adb, `chmod ${f.mode} ${f.path}`);
+    }
+    // Install the SELinux patch. The live-load drops the USB, so this runs
+    // detached and sets the enable flag itself on success — we return "pending"
+    // and the user reconnects + refreshes to read the result.
+    const sepol = sepolicyPayload();
+    if (sepol) {
+      await installSepolicyDetached(adb, sepol, log);
+      return "pending";
+    }
+  } else {
+    // No payload: the boot files must already be installed with natartos.
+    const sh = (await run(adb, `[ -f ${BOOT_SH_DEVICE} ] && echo 1 || echo 0`)).trim() === "1";
+    if (!sh) throw new Error("boot.sh is not installed — install/update natartos first.");
+    await run(adb, "mkdir -p /vendor/etc/init");
+    await pushFile(adb, BOOT_RC_DEVICE, new TextEncoder().encode(BOOT_RC_CONTENT));
+    await run(adb, `chmod 644 ${BOOT_RC_DEVICE}`);
+  }
+
+  await run(adb, `touch ${BOOT_FLAG}`);
+  await run(adb, "sync");
+  return "ok";
+}
+
 export async function setUsbMode(adb: Adb, mode: UsbMode): Promise<void> {
   const cfg = await usbCfgString(mode);
   await run(adb, `setprop sys.usb.config none; sleep 2; setprop sys.usb.config ${cfg}`).catch(() => {
