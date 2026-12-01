@@ -51,6 +51,10 @@ For screen streaming, the [natartos](https://github.com/grom-labs/natartos) disp
 writes the live framebuffer to a shared file; `fb_stream` (a small aarch64 binary pushed
 over ADB) JPEG-encodes it at up to 60 fps and streams frames back over the ADB pipe.
 
+The cold-boot menu hook replaces `/vendor/lib64/gps.default.so` with a shim that `dji_sys`
+loads at boot. See [docs/cold-boot-shim.md](docs/cold-boot-shim.md) for the postmortem of
+what broke in the first version and the gated-constructor rewrite.
+
 ## Tested firmware
 
 | Firmware | ADB root | Notes |
